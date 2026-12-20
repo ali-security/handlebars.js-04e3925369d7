@@ -681,6 +681,85 @@ describe('security issues', function() {
       }).to.throw(/Invalid AST: NumberLiteral value must be a number/);
     });
 
+    it('should not compile data objects passed via dynamic partial lookup', function() {
+      // resolvePartial() used to accept any value with a truthy "call"
+      // property as a compiled partial. A JSON object with "call" and
+      // "type": "Program" then reached env.compile() and was rendered as a
+      // template. Such values are now treated as partial names instead.
+      var payload = createInjectedProgram();
+      payload.call = 1;
+      payload.body[0].escaped = false;
+
+      expect(function() {
+        var template = Handlebars.compile('{{> (lookup . "payload")}}');
+        template({ payload: payload });
+      }).to.throw(/could not be found/);
+    });
+
+    it('should not compile AST-shaped objects registered as partials', function() {
+      expect(function() {
+        var template = Handlebars.compile('{{> payload}}');
+        template({}, { partials: { payload: createInjectedProgram() } });
+      }).to.throw(/must be strings or functions/);
+    });
+
+    function createDepthInjectionProgram() {
+      // A PathExpression whose depth breaks out of the generated
+      // 'depths[' + depth + ']' lookup and runs code.
+      return {
+        type: 'Program',
+        body: [
+          {
+            type: 'MustacheStatement',
+            escaped: true,
+            strip: { open: false, close: false },
+            path: {
+              type: 'PathExpression',
+              data: false,
+              depth: '0]+(function(){throw new Error("INJECTION")})()+depths[0',
+              parts: ['x'],
+              original: 'x'
+            },
+            params: []
+          }
+        ]
+      };
+    }
+
+    it('should reject a non-integer PathExpression depth in compile()', function() {
+      expect(function() {
+        var template = Handlebars.compile(createDepthInjectionProgram());
+        template({});
+      }).to.throw(
+        /Invalid AST: PathExpression depth must be a non-negative integer/
+      );
+    });
+
+    it('should not compile an AST written to @partial-block by a helper', function() {
+      // A helper that writes to its arguments can overwrite the
+      // "partial-block" entry of a parent data frame (reached via @_parent).
+      // The next {{> @partial-block}} must not compile that value.
+      var template = Handlebars.compile(
+        '{{#*inline "wrapper"}}{{> @partial-block}}{{> @partial-block}}{{/inline}}' +
+          '{{#> wrapper}}{{assign @_parent "partial-block" payload}}{{/wrapper}}'
+      );
+
+      expect(function() {
+        template(
+          { payload: createDepthInjectionProgram() },
+          {
+            helpers: {
+              assign: function(target, key, value) {
+                target[key] = value;
+              }
+            }
+          }
+        );
+      }).to.throw(
+        /The partial @partial-block could not be compiled: partials must be strings or functions returning strings/
+      );
+    });
+
     it('should reject non-array blockParams with default options', function() {
       // Program.blockParams.length is interpolated into the generated
       // container.program(...) call regardless of the compile options.
